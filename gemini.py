@@ -1,3 +1,5 @@
+# --- START OF CORRECTED FILE gemini.py ---
+
 import requests
 import json
 import time
@@ -7,15 +9,17 @@ import google.generativeai as genai
 
 BASE_DOC_URL = "http://114.67.231.162/api/doc"
 
+# 配置API密钥，这主要用于独立运行此脚本时。
+# GUI会通过 gemini.genai.configure() 再次设置，所以是安全的。
 try:
     api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        print("警告: 未找到环境变量 GEMINI_API_KEY。请在PyCharm运行配置中设置。")
-    genai.configure(api_key=api_key)
-    gemini_model = genai.GenerativeModel('gemini-2.5-pro')
+    if api_key:
+        genai.configure(api_key=api_key)
+    else:
+        print("警告: 未找到环境变量 GEMINI_API_KEY。GUI运行时将使用界面上输入的密钥。")
 except Exception as e:
-    print(f"Gemini 初始化失败: {e}")
-    gemini_model = None
+    print(f"Gemini 初始化配置失败: {e}")
+
 
 def get_api_doc(api_path: str) -> dict:
     """获取API文档信息"""
@@ -42,9 +46,22 @@ def load_test_data(file_path: str) -> str:
         print(f"读取或处理测试数据文件 '{file_path}' 失败: {e}")
         return "[]"
 
-def design_knowledge_driven_cases(api_doc: dict, test_data_json: str) -> list:
+# --- MODIFICATION START ---
+# 1. 修改函数签名，增加 model_name 参数
+def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model_name: str) -> list:
     """使用Gemini，结合API文档和预设业务数据，设计出引用环境变量的测试用例。"""
-    if not gemini_model or not api_doc:
+    if not api_doc:
+        print("错误：未提供API文档。")
+        return []
+    if not model_name:
+        print("错误：未提供模型名称。")
+        return []
+
+    # 2. 根据传入的 model_name 动态创建模型实例
+    try:
+        model = genai.GenerativeModel(model_name)
+    except Exception as e:
+        print(f"创建Gemini模型 '{model_name}' 失败: {e}")
         return []
 
     prompt_template = """
@@ -86,16 +103,19 @@ def design_knowledge_driven_cases(api_doc: dict, test_data_json: str) -> list:
         test_data_json=test_data_json
     )
 
-    print("\n>>> 正在请求 Gemini 设计智能测试用例，请稍候...")
+    print(f"\n>>> 正在使用模型 {model_name} 请求 Gemini 设计智能测试用例，请稍候...")
     try:
         request_options = {"timeout": 120}
-        response = gemini_model.generate_content(prompt, request_options=request_options)
+        # 3. 使用新创建的 model 实例
+        response = model.generate_content(prompt, request_options=request_options)
 
         raw_text = response.text
+        # 改进的JSON提取，以处理可能的前后非JSON文本
         json_match = re.search(r'\[.*\]', raw_text, re.DOTALL)
 
         if not json_match:
             print("【错误】在Gemini的响应中未能找到有效的JSON数组。")
+            print("Gemini 原始响应:", raw_text)
             return []
 
         json_string = json_match.group(0)
@@ -108,6 +128,7 @@ def design_knowledge_driven_cases(api_doc: dict, test_data_json: str) -> list:
         if 'response' in locals() and hasattr(response, 'text'):
             print("Gemini 原始响应(部分):", response.text[:500])
         return []
+# --- MODIFICATION END ---
 
 
 def generate_scripts_for_case(api_doc: dict, test_case: dict) -> str:
@@ -234,7 +255,11 @@ if __name__ == "__main__":
         api_doc = get_api_doc(target_api_path)
 
         if api_doc:
-            test_cases = design_knowledge_driven_cases(api_doc, test_data)
+            # --- MODIFICATION START ---
+            # 4. 在测试运行中，传递一个默认的模型名称
+            default_model = "gemini-1.5-pro-latest"
+            test_cases = design_knowledge_driven_cases(api_doc, test_data, default_model)
+            # --- MODIFICATION END ---
 
             if not test_cases:
                 print("\n未能从Gemini获取测试用例。")
@@ -245,3 +270,4 @@ if __name__ == "__main__":
                 for case in test_cases:
                     script_block = generate_scripts_for_case(api_doc, case)
                     print(script_block)
+# --- END OF CORRECTED FILE gemini.py ---

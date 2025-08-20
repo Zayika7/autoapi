@@ -15,6 +15,68 @@ DOUBAO_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 DOUBAO_CHAT_URL = "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
 DOUBAO_API_KEY = os.environ.get("DOUBAO_API_KEY")  # 用户必须通过环境变量或GUI配置
 
+def _try_parse_json_array(text: str):
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, list) else None
+    except Exception:
+        return None
+
+def _repair_json_array_text(text: str) -> str:
+    # 轻量修复：
+    fixed = text
+    # 1) 中文逗号 -> 西文逗号
+    fixed = fixed.replace('，', ',')
+    # 2) 去除对象/数组末尾的尾随逗号
+    fixed = re.sub(r',\s*([}\]])', r'\1', fixed)
+    return fixed
+
+def _extract_json_array_from_text(raw_text: str) -> str:
+    # 优先提取 ```json 代码块
+    code_blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)```", raw_text)
+    for block in code_blocks:
+        candidate = block.strip()
+        if candidate.startswith('['):
+            if _try_parse_json_array(candidate) is not None:
+                return candidate
+            repaired = _repair_json_array_text(candidate)
+            if _try_parse_json_array(repaired) is not None:
+                return repaired
+
+    # 回退：用括号配对提取第一个完整的数组
+    start = raw_text.find('[')
+    if start != -1:
+        depth = 0
+        in_string = False
+        escape = False
+        for i in range(start, len(raw_text)):
+            ch = raw_text[i]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == '\\':
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            else:
+                if ch == '"':
+                    in_string = True
+                elif ch == '[':
+                    depth += 1
+                elif ch == ']':
+                    depth -= 1
+                    if depth == 0:
+                        candidate = raw_text[start:i+1]
+                        if _try_parse_json_array(candidate) is not None:
+                            return candidate
+                        repaired = _repair_json_array_text(candidate)
+                        if _try_parse_json_array(repaired) is not None:
+                            return repaired
+                        # 返回候选，尽管可能不合法，供上层打印诊断
+                        return candidate
+    return ""
+
 def get_doubao_appkey():
     """获取豆包的appkey（需要用户手动配置或通过抓包获取）"""
     # 优先从环境变量获取
@@ -31,7 +93,7 @@ def get_doubao_appkey():
         return None
     return DOUBAO_API_KEY
 
-def call_doubao_api(prompt: str, model: str = "doubao-seed-1-6-250615") -> str:
+def call_doubao_api(prompt: str, model: str = "doubao-seed-1-6-flash-250715") -> str:
     """调用豆包API生成内容"""
     api_key = get_doubao_appkey()
     if not api_key:
@@ -61,7 +123,7 @@ def call_doubao_api(prompt: str, model: str = "doubao-seed-1-6-250615") -> str:
                 }
             ],
             temperature=0.7,
-            max_tokens=4000
+            max_tokens=30000
         )
         
         if response.choices and len(response.choices) > 0:
@@ -76,7 +138,7 @@ def call_doubao_api(prompt: str, model: str = "doubao-seed-1-6-250615") -> str:
         print(f"调用豆包API失败: {e}")
         return ""
 
-def call_doubao_api_fallback(prompt: str, model: str = "doubao-seed-1-6-250615") -> str:
+def call_doubao_api_fallback(prompt: str, model: str = "doubao-seed-1-6-flash-250715") -> str:
     """备用方法：直接HTTP调用豆包API"""
     api_key = get_doubao_appkey()
     if not api_key:
@@ -104,7 +166,7 @@ def call_doubao_api_fallback(prompt: str, model: str = "doubao-seed-1-6-250615")
             }
         ],
         "temperature": 0.7,
-        "max_tokens": 4000
+        "max_tokens": 30000
     }
     
     for endpoint in api_endpoints:
@@ -131,7 +193,7 @@ def call_doubao_api_fallback(prompt: str, model: str = "doubao-seed-1-6-250615")
             continue
     return ""
 
-def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model: str = "doubao-seed-1-6-250615") -> list:
+def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model: str = "doubao-seed-1-6-flash-250715") -> list:
     """使用豆包API，结合API文档和预设业务数据，设计出引用环境变量的测试用例。"""
     if not api_doc:
         return []
@@ -194,14 +256,13 @@ def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model: str
             print("豆包API未返回有效内容")
             return []
 
-        json_match = re.search(r'\[.*\]', raw_text, re.DOTALL)
+        json_string = _extract_json_array_from_text(raw_text)
 
-        if not json_match:
+        if not json_string:
             print("在豆包API的响应中未能找到有效的JSON数组。")
             print("原始响应内容:", raw_text[:1000])
             return []
 
-        json_string = json_match.group(0)
         test_cases = json.loads(json_string)
 
         print(f"<<< 豆包API成功设计了 {len(test_cases)} 个智能测试用例！")
@@ -297,6 +358,8 @@ def generate_scripts_for_case(api_doc: dict, test_case: dict) -> str:
     business_param_parts = []
     # 记录需要覆盖写入 BeanShell 变量定义的特殊字面量（如复杂对象参数）
     special_literal_overrides = {}
+    # 记录需要将多变量合并到单一占位符（如 trade_ids）的映射
+    combined_multi_var_map = {}
     for param_def in api_args:
         name = param_def['name']
         if name in case_params:
@@ -314,11 +377,20 @@ def generate_scripts_for_case(api_doc: dict, test_case: dict) -> str:
 
             # 根据值的类型决定格式
             if isinstance(value, str) and value.startswith('${'):
-                # 对于变量引用
+                # 对于变量引用（支持逗号分隔的多变量）
+                var_names = re.findall(r'\$\{([a-zA-Z0-9_]+)\}', value)
+                is_multi_vars = len(var_names) >= 2
                 if name == 'page' or name == 'limit': # 理论上不会走到这里，但作为保险
                     business_param_parts.append(f"{name}={value}")
+                elif is_multi_vars:
+                    # 多变量：改为使用单一变量占位，值在前置脚本中拼接为逗号分隔；请求体不整体编码，避免逗号被编码
+                    combined_multi_var_map[name] = var_names
+                    business_param_parts.append(f"{name}=${{{name}}}")
+                elif len(var_names) == 1:
+                    business_param_parts.append(f"{name}=${{__urlencode(${{{var_names[0]}}})}}")
                 else:
-                    business_param_parts.append(f"{name}=${{__urlencode({value})}}")
+                    # 非常规格式，回退为原样
+                    business_param_parts.append(f"{name}={value}")
             else:
                 # 对于字面量值 (page, limit, 或AI创造的负向用例值)
                 business_param_parts.append(f"{name}={value}")
@@ -336,23 +408,44 @@ def generate_scripts_for_case(api_doc: dict, test_case: dict) -> str:
             escaped_value = str(value_to_store).replace('\\', '\\\\').replace('"', '\\"')
             beanshell_vars_def.append(f'vars.put("{name}", "{escaped_value}");')
 
+    # 为需要合并的多变量生成赋值语句：将多个变量用逗号拼接后放入目标变量名
+    for target_name, pieces in sorted(combined_multi_var_map.items()):
+        conditions = ' && '.join([f'vars.get("{vn}") != null' for vn in pieces])
+        beanshell_vars_def.append('java.util.ArrayList __parts = new java.util.ArrayList();')
+        for vn in pieces:
+            beanshell_vars_def.append(f'if (vars.get("{vn}") != null) {{ __parts.add(vars.get("{vn}")); }}')
+        beanshell_vars_def.append('if (__parts.size() > 0) {')
+        beanshell_vars_def.append('    StringBuffer __buf = new StringBuffer();')
+        beanshell_vars_def.append('    for (int i = 0; i < __parts.size(); i++) {')
+        beanshell_vars_def.append('        __buf.append(__parts.get(i));')
+        beanshell_vars_def.append('        if (i < __parts.size() - 1) { __buf.append(","); }')
+        beanshell_vars_def.append('    }')
+        beanshell_vars_def.append(f'    vars.put("{target_name}", __buf.toString());')
+        beanshell_vars_def.append('} else {')
+        beanshell_vars_def.append(f'    vars.put("{target_name}", "");')
+        beanshell_vars_def.append('}')
+
     # 2. 生成签名逻辑 (第二个前置脚本)
     beanshell_sign_builder_parts = []
     for part in sorted_business_params:
         param_name, value_str = (part.split('=', 1) + [''])[:2]
 
-        if value_str.startswith('${'): # 如果是变量引用
-            env_var_name = re.search(r'\${(.*)}', value_str).group(1)
-            # 对于被__urlencode包裹的，提取内部的变量名
-            if "__urlencode" in env_var_name:
-                env_var_name = re.search(r'\${(.*)}', env_var_name).group(1)
-
-            if param_name == 'page' or param_name == 'limit':
-                beanshell_sign_builder_parts.append(f'if (vars.get("{env_var_name}") != null) {{ paramParts.add("{param_name}=" + vars.get("{env_var_name}")); }}')
-            else:
-                beanshell_sign_builder_parts.append(f'if (vars.get("{env_var_name}") != null) {{ paramParts.add("{param_name}=" + URLEncoder.encode(vars.get("{env_var_name}"), "UTF-8")); }}')
-        else: # 对于字面量值
+        # 提取其中的 JMeter 变量名，并忽略 __urlencode 包裹
+        var_names = [vn for vn in re.findall(r'\$\{([a-zA-Z0-9_]+)\}', value_str) if vn != '__urlencode']
+        if len(var_names) == 0:
+            # 无变量引用，按字面量加入
             beanshell_sign_builder_parts.append(f'paramParts.add("{part}");')
+            continue
+
+        if param_name == 'page' or param_name == 'limit':
+            env_var_name = var_names[0]
+            beanshell_sign_builder_parts.append(f'if (vars.get("{env_var_name}") != null) {{ paramParts.add("{param_name}=" + vars.get("{env_var_name}")); }}')
+        elif len(var_names) >= 2:
+            # 多变量：签名侧使用原值（不对逗号编码），与请求体保持一致
+            beanshell_sign_builder_parts.append(f'if (vars.get("{param_name}") != null) {{ paramParts.add("{param_name}=" + vars.get("{param_name}")); }}')
+        else:
+            env_var_name = var_names[0]
+            beanshell_sign_builder_parts.append(f'if (vars.get("{env_var_name}") != null) {{ paramParts.add("{param_name}=" + URLEncoder.encode(vars.get("{env_var_name}"), "UTF-8")); }}')
 
     pre_script_template = f"""
 import java.security.MessageDigest;
@@ -372,7 +465,7 @@ for (int i = 0; i < paramParts.size(); i++) {{
 String argsBody = argsBodyBuffer.toString();
 
 String time = String.valueOf(System.currentTimeMillis() / 1000);
-String stringToSign = vars.get("secret") + "_app=" + vars.get("appKey") + "&_s=&_t=" + time + "&" + argsBody + vars.get("secret");
+String stringToSign = vars.get("secret") + "_app=" + vars.get("appKey") + "&_t=" + time + "&" + argsBody + vars.get("secret");
 
 log.info("String to sign: " + stringToSign);
 
@@ -387,8 +480,8 @@ vars.put("signature", signature);
 vars.put("time", time);
 """
 
-    # 3. 准备请求体
-    request_body_text = f"_app=${{appKey}}&_s=&_sign=${{signature}}&_t=${{time}}&{sorted_business_params_str}"
+    # 3. 准备请求体（按官方文档顺序：_app, _t, 业务参数, _sign）
+    request_body_text = f"_app=${{appKey}}&_t=${{time}}&{sorted_business_params_str}&_sign=${{signature}}"
 
     # 组合输出
     output_lines = []
@@ -471,7 +564,7 @@ if __name__ == "__main__":
         test_data = load_test_data(env_file_path)
 
         if test_data != "[]":
-            target_api_path = "/erp/opentrade/modify/order/batchmodifywarehouse"
+            target_api_path = "/erp/b2c/trades/erp/status"
             api_doc = get_api_doc(target_api_path)
 
             if api_doc:
