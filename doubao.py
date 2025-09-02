@@ -75,6 +75,19 @@ def _extract_json_array_from_text(raw_text: str) -> str:
                             return repaired
                         # 返回候选，尽管可能不合法，供上层打印诊断
                         return candidate
+        # 若未能找到完整闭合，尝试容错：截取到最后一个 ']' 或 '}' 并补齐
+        last_bracket = raw_text.rfind(']')
+        if last_bracket > start:
+            candidate = raw_text[start:last_bracket+1]
+            repaired = _repair_json_array_text(candidate)
+            if _try_parse_json_array(repaired) is not None:
+                return repaired
+        last_brace = raw_text.rfind('}')
+        if last_brace > start:
+            candidate = raw_text[start:last_brace+1] + ']'
+            repaired = _repair_json_array_text(candidate)
+            if _try_parse_json_array(repaired) is not None:
+                return repaired
     return ""
 
 def get_doubao_appkey():
@@ -114,25 +127,48 @@ def call_doubao_api(prompt: str, model: str = "doubao-seed-1-6-flash-250715") ->
             api_key=api_key,
         )
         
-        response = client.chat.completions.create(
+        # 优先尝试非流式（部分服务端会截断），若失败再尝试流式拼接
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": prompt
+                    }
+                ],
+                temperature=0.6,
+                max_tokens=20000
+            )
+            if response.choices and len(response.choices) > 0:
+                content = response.choices[0].message.content
+                print(f"<<< 豆包API成功设计了测试用例！")
+                return content
+        except Exception as e_non_stream:
+            print(f"普通模式可能被截断/失败，尝试流式模式: {e_non_stream}")
+
+        # 流式：逐块拼接，减少截断风险
+        stream = client.chat.completions.create(
             model=model,
-            messages=[
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
-            temperature=0.7,
-            max_tokens=30000
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.6,
+            max_tokens=20000,
+            stream=True
         )
-        
-        if response.choices and len(response.choices) > 0:
-            content = response.choices[0].message.content
-            print(f"<<< 豆包API成功设计了测试用例！")
+        chunks = []
+        for event in stream:
+            try:
+                delta = getattr(event.choices[0].delta, "content", None)
+                if delta:
+                    chunks.append(delta)
+            except Exception:
+                continue
+        content = "".join(chunks)
+        if content:
+            print(f"<<< 豆包API成功设计了测试用例！（流式）")
             return content
-        else:
-            print("豆包API返回格式异常")
-            return ""
+        print("豆包API返回为空")
+        return ""
             
     except Exception as e:
         print(f"调用豆包API失败: {e}")
@@ -193,8 +229,11 @@ def call_doubao_api_fallback(prompt: str, model: str = "doubao-seed-1-6-flash-25
             continue
     return ""
 
-def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model: str = "doubao-seed-1-6-flash-250715") -> list:
-    """使用豆包API，结合API文档和预设业务数据，设计出引用环境变量的测试用例。"""
+def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model: str = "doubao-seed-1-6-flash-250715", extra_required_params: list | None = None, max_cases: int = 6) -> list:
+    """使用豆包API，结合API文档和预设业务数据，设计出引用环境变量的测试用例。
+
+    extra_required_params: 由用户二次选择的、需要强制覆盖提供值的参数名列表（顶层参数名）。
+    """
     if not api_doc:
         return []
 
@@ -215,8 +254,24 @@ def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model: str
     **第三部分：这些是 `args` 中引用的复杂对象模型文档（当存在时）。**
     - 你需要基于这些模型的字段来构建对应参数（如 query_body、query_extend）的 JSON 结构。
     - 仅使用与业务有关的必需或常用字段，避免无意义的冗余字段。
+    - **特别注意**：如果模型包含嵌套的复杂对象（如数组元素中的字段也是复杂对象），请递归构建完整的JSON结构。
+    - **字段名要求**：必须严格按照模型文档中的字段名，不要使用别名或简化名称。例如，如果模型中是 `item_title`，就不要写成 `title`。
+    - **重要提醒**：在构建嵌套JSON结构时，请仔细检查每个字段名是否与模型文档完全一致。常见的错误包括：
+      * 将 `item_title` 写成 `title`
+      * 将 `item_id` 写成 `id` 或 `goods_id`
+      * 将 `size` 写成 `quantity` 或 `num`
+      * 将 `order_id` 写成 `orderId` 或 `sub_order_id`
     ```json
     {related_models_json}
+    ```
+
+    **第四部分：这些“参数路径”在本轮必须被覆盖并提供有效值（除非文档声明为系统参数）**
+    - 这些是由人工二次确认后追加的“必填/强制覆盖”参数，请在所有你产出的用例中优先考虑并确保提供值。
+    - 如果它们的取值来源于环境变量库，请使用 `${{变量名}}` 的引用格式；如需字面量，应符合业务语义。
+    - 支持顶层或嵌套路径，使用点号/下标表示，例如：`query_body.orders[0].item_title`。
+    - 如果涉及复杂对象（如 `query_body`、`orders` 等），请确保结构完整且字段名严格匹配模型文档。
+    ```json
+    {extra_required_params_json}
     ```
 
     **你的核心工作方法和原则：**
@@ -228,6 +283,7 @@ def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model: str
     4.  **设计业务场景！** 创造有意义的组合，而不是测试无用的技术细节。例如：
         - 设计一个"【专项】查询序列号商品"的用例，此时`goods`参数就应该引用`${{goodcode_sn}}`。
         - 设计一个"【组合】查询特定B2C店铺的组合商品"的用例，此时`shop_nick`应引用`${{b2c_shopNick}}`，`goods`应引用`${{coproduct}}`。
+        - 对于包含嵌套数组的参数（如`orders`），请确保使用正确的字段名：`item_title`而不是`title`，`size`而不是`num`。
     5.  **特殊参数**：
         -   **`page`和`limit`**：完全不需要为它们设计边界值或异常用例。在所有用例中，如果需要，请默认使用 `page=1` 和 `limit=20` 的**字面量值**。
     6.  **负向用例同样重要**：
@@ -238,16 +294,31 @@ def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model: str
     - 你的整个回答必须是一个**纯粹的、合法的JSON数组**。
     - `case_name`键的值**必须是中文**，简洁明了，能体现测试目的。
     - `parameters`键的值是一个对象，其键值对必须遵循上述的**引用格式**（`page`, `limit`, 和创造性负向用例的值除外）。
+    - 请最多输出 {max_cases} 条用例，确保内容精炼、避免解释文字，仅输出数组本身。
+
+    **JSON结构示例（正确格式）：**
+    对于包含嵌套数组的参数，请使用如下格式：
+    ```json
+    {
+      "case_name": "【正向】创建包含商品明细的B2C订单",
+      "parameters": {
+        "trades": "[{\"shop_nick\":\"${b2c_shopNick}\",\"trade_id\":\"AUTO_TRADE_${__time(yyyyMMddHHmmssSSS,)}_N001\",\"orders\":[{\"item_id\":\"${goodcode}\",\"item_title\":\"open测试普通商品\",\"size\":1,\"order_id\":\"SUB_${__time(yyyyMMddHHmmssSSS,)}_001\"}]}]"
+      }
+    }
+    ```
+    注意：`orders`数组中的字段名必须与模型文档完全一致：`item_title`、`item_id`、`size`、`order_id`等。
     """
 
     # 采集复杂对象模型文档，用于增强提示
     related_models = collect_related_models(api_doc)
 
-    prompt = prompt_template.format(
-        api_doc_json=json.dumps(api_doc, ensure_ascii=False,indent=2),
-        test_data_json=test_data_json,
-        related_models_json=json.dumps(related_models, ensure_ascii=False, indent=2)
-    )
+    # 使用字符串替换而不是format方法，避免花括号冲突
+    prompt = prompt_template
+    prompt = prompt.replace("{api_doc_json}", json.dumps(api_doc, ensure_ascii=False,indent=2))
+    prompt = prompt.replace("{test_data_json}", test_data_json)
+    prompt = prompt.replace("{related_models_json}", json.dumps(related_models, ensure_ascii=False, indent=2))
+    prompt = prompt.replace("{extra_required_params_json}", json.dumps(extra_required_params or [], ensure_ascii=False, indent=2))
+    prompt = prompt.replace("{max_cases}", str(max_cases))
 
     try:
         raw_text = call_doubao_api(prompt, model)
@@ -272,29 +343,75 @@ def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model: str
         return []
 
 def collect_related_models(api_doc: dict) -> dict:
-    """收集 args 中包含 type.url 的复杂对象模型，返回 {param_name: model_doc}。"""
+    """收集 args 中包含 type.url 的复杂对象模型，返回 {param_name: model_doc}。支持递归解析嵌套对象。"""
     models: dict = {}
+    
+    def _collect_from_type(param_type: dict, param_name: str = ""):
+        """递归收集类型定义中的模型"""
+        if not isinstance(param_type, dict):
+            return
+            
+        # 直接URL类型
+        if param_type.get('url'):
+            try:
+                resp = requests.get(param_type['url'], timeout=20)
+                resp.raise_for_status()
+                model_data = resp.json()
+                if param_name:
+                    models[param_name] = model_data
+                return model_data
+            except Exception as fetch_err:
+                error_data = {"_error": f"fetch_failed: {str(fetch_err)}", "url": param_type['url']}
+                if param_name:
+                    models[param_name] = error_data
+                return error_data
+        
+        # 数组类型，递归处理元素
+        if param_type.get('kind') == 'Array' and isinstance(param_type.get('element'), dict):
+            element_data = _collect_from_type(param_type['element'], f"{param_name}_element" if param_name else "element")
+            if element_data and not element_data.get('_error'):
+                # 如果数组元素也是复杂对象，递归收集其内部字段
+                _collect_nested_fields(element_data, f"{param_name}_nested" if param_name else "nested")
+    
+    def _collect_nested_fields(model_data: dict, prefix: str = ""):
+        """收集嵌套模型中的字段定义"""
+        if not isinstance(model_data, dict):
+            return
+            
+        # 遍历模型的所有字段
+        for field_name, field_info in model_data.items():
+            if not isinstance(field_info, dict):
+                continue
+                
+            field_type = field_info.get('type')
+            if not isinstance(field_type, dict):
+                continue
+                
+            # 如果字段类型有URL，递归收集
+            if field_type.get('url'):
+                nested_name = f"{prefix}_{field_name}" if prefix else field_name
+                _collect_from_type(field_type, nested_name)
+            # 如果字段类型是数组且元素有URL，递归收集
+            elif field_type.get('kind') == 'Array' and isinstance(field_type.get('element'), dict):
+                nested_name = f"{prefix}_{field_name}" if prefix else field_name
+                _collect_from_type(field_type, nested_name)
+    
     try:
         args = api_doc.get("request", {}).get("args", [])
         for arg in args:
             if not isinstance(arg, dict):
                 continue
             name = arg.get("name")
-            t = arg.get("type")
-            if not name or not isinstance(t, dict):
+            param_type = arg.get("type")
+            if not name or not isinstance(param_type, dict):
                 continue
-            url = t.get("url")
-            if not url:
-                continue
-            try:
-                resp = requests.get(url, timeout=20)
-                resp.raise_for_status()
-                models[name] = resp.json()
-            except Exception as fetch_err:
-                # 失败时跳过，不影响主流程
-                models[name] = {"_error": f"fetch_failed: {str(fetch_err)}", "url": url}
-    except Exception:
-        pass
+                
+            # 递归收集该参数类型的所有相关模型
+            _collect_from_type(param_type, name)
+            
+    except Exception as e:
+        print(f"收集相关模型时出错: {e}")
+        
     return models
 
 def get_api_doc(api_path: str) -> dict:
@@ -352,6 +469,8 @@ def generate_scripts_for_case(api_doc: dict, test_case: dict) -> str:
     """为单个测试用例生成最终正确的BeanShell脚本和请求体"""
     case_name = test_case.get("case_name", "未命名用例")
     case_params = test_case.get("parameters", {})
+    # 规范化占位符格式：将 ${{var}} 统一为 ${var}
+    case_params = _normalize_placeholders_recursive(case_params)
     api_args = api_doc.get("request", {}).get("args", [])
 
     # 准备业务参数部分
@@ -368,6 +487,14 @@ def generate_scripts_for_case(api_doc: dict, test_case: dict) -> str:
             # 若参数类型含有 URL（表示是一个模型/复杂对象），则按 JSON 对待并进行"压缩+转义"
             param_type = param_def.get('type') if isinstance(param_def.get('type'), dict) else None
             if isinstance(param_type, dict) and param_type.get('url'):
+                # 对字面量值进行规范化，并存入 vars，再在签名/请求体使用 ${__urlencode(${var})}
+                if not (isinstance(value, str) and value.startswith('${')):
+                    normalized = _normalize_json_like_to_compact_text(value)
+                    special_literal_overrides[name] = normalized
+                business_param_parts.append(f"{name}=${{__urlencode(${{{name}}})}}")
+                continue
+            # 若参数类型是 Array 且包含复杂对象，也需要进行压缩转义
+            elif isinstance(param_type, dict) and param_type.get('kind') == 'Array' and param_type.get('element', {}).get('url'):
                 # 对字面量值进行规范化，并存入 vars，再在签名/请求体使用 ${__urlencode(${var})}
                 if not (isinstance(value, str) and value.startswith('${')):
                     normalized = _normalize_json_like_to_compact_text(value)
@@ -531,6 +658,28 @@ def _normalize_json_like_to_compact_text(value) -> str:
         # 兜底：转字符串
         return str(value)
 
+def _normalize_var_placeholders_in_text(text: str) -> str:
+    """将 ${{var}} 形式规范化为 ${var}。对非字符串输入原样返回。"""
+    try:
+        if not isinstance(text, str):
+            return text
+        return re.sub(r"\$\{\{([a-zA-Z0-9_]+)\}\}", r"${\1}", text)
+    except Exception:
+        return text
+
+def _normalize_placeholders_recursive(value):
+    """递归规范化任意结构中的占位符文本。"""
+    try:
+        if isinstance(value, dict):
+            return {k: _normalize_placeholders_recursive(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_normalize_placeholders_recursive(v) for v in value]
+        if isinstance(value, str):
+            return _normalize_var_placeholders_in_text(value)
+        return value
+    except Exception:
+        return value
+
 # --- 测试函数 ---
 def test_doubao_connection():
     """测试豆包API连接和基本功能"""
@@ -564,7 +713,7 @@ if __name__ == "__main__":
         test_data = load_test_data(env_file_path)
 
         if test_data != "[]":
-            target_api_path = "/erp/b2c/trades/erp/status"
+            target_api_path = "/erp/b2c/trades/open"
             api_doc = get_api_doc(target_api_path)
 
             if api_doc:

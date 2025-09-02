@@ -21,7 +21,9 @@ def load_config():
         "api_path": "/erp/opentrade/v2/list/trades",
         "model": "gemini-1.5-pro-latest",  # 默认使用Gemini模型
         "api_key": "",  # 用户必须自己配置API密钥
-        "test_data_file": "MS_25_Environments_variables.json"
+        "test_data_file": "MS_25_Environments_variables.json",
+        "proxy_enabled": False,  # 是否启用代理
+        "proxy_url": "http://127.0.0.1:7890"  # 代理地址
     }
     
     try:
@@ -97,6 +99,8 @@ class App(tk.Tk):
         self.api_key_var = tk.StringVar(value=self.config.get("api_key", ""))
         
         self.test_data_file_var = tk.StringVar(value=self.config.get("test_data_file", "MS_25_Environments_variables.json"))
+        self.proxy_enabled_var = tk.BooleanVar(value=self.config.get("proxy_enabled", False))
+        self.proxy_url_var = tk.StringVar(value=self.config.get("proxy_url", "http://127.0.0.1:7890"))
 
         self.test_cases = []
         self.script_blocks = []
@@ -113,6 +117,8 @@ class App(tk.Tk):
         self.model_var.trace_add("write", self._on_config_change)
         self.api_key_var.trace_add("write", self._on_config_change)
         self.test_data_file_var.trace_add("write", self._on_config_change)
+        self.proxy_enabled_var.trace_add("write", self._on_config_change)
+        self.proxy_url_var.trace_add("write", self._on_config_change)
 
     def _on_config_change(self, *args):
         """配置变更时的回调函数"""
@@ -124,7 +130,9 @@ class App(tk.Tk):
             "api_path": self.api_path_var.get(),
             "model": self.model_var.get(),
             "api_key": self.api_key_var.get(),
-            "test_data_file": self.test_data_file_var.get()
+            "test_data_file": self.test_data_file_var.get(),
+            "proxy_enabled": self.proxy_enabled_var.get(),
+            "proxy_url": self.proxy_url_var.get()
         }
         save_config(current_config)
 
@@ -145,6 +153,8 @@ class App(tk.Tk):
             self.model_var.set(self.config["model"])
             self.api_key_var.set(self.config["api_key"])
             self.test_data_file_var.set(self.config["test_data_file"])
+            self.proxy_enabled_var.set(self.config["proxy_enabled"])
+            self.proxy_url_var.set(self.config["proxy_url"])
             
             self.update_file_status()
 
@@ -178,6 +188,18 @@ class App(tk.Tk):
         
         self.file_status_var = tk.StringVar(value="")
         ttk.Label(file_row, textvariable=self.file_status_var, foreground="green").pack(side=tk.LEFT, padx=8)
+
+        # 代理配置行
+        proxy_row = ttk.Frame(self)
+        proxy_row.pack(fill=tk.X, padx=12, pady=4)
+        
+        ttk.Checkbutton(proxy_row, text="启用代理", variable=self.proxy_enabled_var).pack(side=tk.LEFT)
+        ttk.Label(proxy_row, text="代理地址:").pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Entry(proxy_row, textvariable=self.proxy_url_var, width=30).pack(side=tk.LEFT, padx=4)
+        ttk.Button(proxy_row, text="测试代理", command=self.test_proxy).pack(side=tk.LEFT, padx=4)
+        
+        self.proxy_status_var = tk.StringVar(value="")
+        ttk.Label(proxy_row, textvariable=self.proxy_status_var, foreground="blue").pack(side=tk.LEFT, padx=8)
 
         status_row = ttk.Frame(self)
         status_row.pack(fill=tk.X, padx=12)
@@ -243,6 +265,45 @@ class App(tk.Tk):
             self.test_data_file_var.set(file_path)
             self.update_file_status()
 
+    def test_proxy(self):
+        """测试代理连接"""
+        if not self.proxy_enabled_var.get():
+            self.proxy_status_var.set("代理未启用")
+            return
+            
+        proxy_url = self.proxy_url_var.get().strip()
+        if not proxy_url:
+            self.proxy_status_var.set("请输入代理地址")
+            return
+            
+        def test_in_thread():
+            try:
+                import requests
+                self.proxy_status_var.set("正在测试代理...")
+                
+                proxies = {
+                    'http': proxy_url,
+                    'https': proxy_url
+                }
+                
+                # 测试代理连接
+                response = requests.get('http://httpbin.org/ip', 
+                                      proxies=proxies, 
+                                      timeout=10)
+                
+                if response.status_code == 200:
+                    result = response.json()
+                    ip = result.get('origin', '未知')
+                    self.proxy_status_var.set(f"代理正常 (IP: {ip})")
+                else:
+                    self.proxy_status_var.set("代理连接失败")
+                    
+            except Exception as e:
+                self.proxy_status_var.set(f"代理测试失败: {str(e)}")
+        
+        # 在后台线程中测试代理
+        threading.Thread(target=test_in_thread, daemon=True).start()
+
     def update_file_status(self):
         """更新文件状态显示"""
         file_path = self.test_data_file_var.get()
@@ -298,6 +359,27 @@ class App(tk.Tk):
     def _generate_in_thread(self):
         """在线程中执行生成逻辑"""
         try:
+            # 配置代理设置
+            if self.proxy_enabled_var.get():
+                proxy_url = self.proxy_url_var.get().strip()
+                if proxy_url:
+                    os.environ['HTTP_PROXY'] = proxy_url
+                    os.environ['HTTPS_PROXY'] = proxy_url
+                    # 重新配置gemini模块的代理
+                    gemini.PROXY_CONFIG['http'] = proxy_url
+                    gemini.PROXY_CONFIG['https'] = proxy_url
+                    gemini.configure_gemini_proxy()
+                    print(f"已应用代理设置: {proxy_url}")
+            else:
+                # 清除代理设置
+                if 'HTTP_PROXY' in os.environ:
+                    del os.environ['HTTP_PROXY']
+                if 'HTTPS_PROXY' in os.environ:
+                    del os.environ['HTTPS_PROXY']
+                gemini.PROXY_CONFIG['http'] = None
+                gemini.PROXY_CONFIG['https'] = None
+                print("已清除代理设置")
+            
             # 配置Gemini API密钥
             api_key = self.api_key_var.get()
             gemini.genai.configure(api_key=api_key)
