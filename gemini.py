@@ -7,7 +7,17 @@ import os
 import re
 import google.generativeai as genai
 
+try:
+    from openai import OpenAI
+    OPENAI_AVAILABLE = True
+except ImportError:
+    OPENAI_AVAILABLE = False
+    print("警告: 未安装openai库，反代功能将不可用。如需使用反代，请运行: pip install openai")
+
 BASE_DOC_URL = "http://114.67.231.162/api/doc"
+
+# 反代配置（如果使用反代服务访问Gemini）
+GEMINI_BASE_URL = os.environ.get("GEMINI_BASE_URL", "")  # 如果设置，将使用openai库通过反代访问
 
 # 代理配置
 PROXY_CONFIG = {
@@ -278,23 +288,121 @@ def collect_related_models(api_doc: dict) -> dict:
         
     return models
 
+def call_gemini_api(prompt: str, model_name: str, api_key: str, base_url: str = None) -> str:
+    """调用Gemini API生成内容，支持通过反代或直接调用
+    
+    Args:
+        prompt: 提示词
+        model_name: 模型名称
+        api_key: API密钥
+        base_url: 反代URL（如果提供，将使用openai库通过反代访问；否则使用google-generativeai库）
+    
+    Returns:
+        API返回的文本内容
+    """
+    if base_url and OPENAI_AVAILABLE:
+        # 使用openai库通过反代访问
+        try:
+            print(f">>> 正在通过反代请求Gemini API设计智能测试用例，请稍候...")
+            print(f"反代URL: {base_url}")
+            print(f"使用模型: {model_name}")
+            
+            client = OpenAI(
+                base_url=base_url,
+                api_key=api_key,
+            )
+            
+            # 优先尝试非流式
+            try:
+                response = client.chat.completions.create(
+                    model=model_name,
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": prompt
+                        }
+                    ],
+                    temperature=0.6,
+                    max_tokens=20000
+                )
+                if response.choices and len(response.choices) > 0:
+                    content = response.choices[0].message.content
+                    print(f"<<< 通过反代成功设计了测试用例！")
+                    return content
+            except Exception as e_non_stream:
+                print(f"普通模式可能被截断/失败，尝试流式模式: {e_non_stream}")
+            
+            # 流式：逐块拼接
+            stream = client.chat.completions.create(
+                model=model_name,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.6,
+                max_tokens=20000,
+                stream=True
+            )
+            chunks = []
+            for event in stream:
+                try:
+                    delta = getattr(event.choices[0].delta, "content", None)
+                    if delta:
+                        chunks.append(delta)
+                except Exception:
+                    continue
+            content = "".join(chunks)
+            if content:
+                print(f"<<< 通过反代成功设计了测试用例！（流式）")
+                return content
+            print("反代API返回为空")
+            return ""
+                
+        except Exception as e:
+            print(f"通过反代调用Gemini API失败: {e}")
+            return ""
+    else:
+        # 使用google-generativeai库直接调用
+        try:
+            print(f">>> 正在使用模型 {model_name} 请求 Gemini 设计智能测试用例，请稍候...")
+            # 配置API密钥（如果尚未配置）
+            if api_key:
+                genai.configure(api_key=api_key)
+            model = genai.GenerativeModel(model_name)
+            request_options = {"timeout": 120}
+            response = model.generate_content(prompt, request_options=request_options)
+            
+            if response.text:
+                print(f"<<< Gemini 成功设计了测试用例！")
+                return response.text
+            else:
+                print("Gemini未返回有效内容")
+                return ""
+        except Exception as e:
+            print(f"调用Gemini API时出错: {e}")
+            return ""
+
+
 # --- MODIFICATION START ---
-# 1. 修改函数签名，增加 model_name 参数
-def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model_name: str) -> list:
-    """使用Gemini，结合API文档和预设业务数据，设计出引用环境变量的测试用例。"""
+# 1. 修改函数签名，增加 extra_required_params 和 max_cases 参数
+def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model_name: str, extra_required_params: list | None = None, max_cases: int = 6, api_key: str = None, base_url: str = None) -> list:
+    """使用Gemini，结合API文档和预设业务数据，设计出引用环境变量的测试用例。
+    
+    extra_required_params: 由用户二次选择的、需要强制覆盖提供值的参数名列表（顶层参数名）。
+    max_cases: 最多生成的测试用例数量。
+    api_key: API密钥（如果通过反代访问，必须提供）
+    base_url: 反代URL（如果提供，将使用openai库通过反代访问；否则使用google-generativeai库）
+    """
     if not api_doc:
         print("错误：未提供API文档。")
         return []
     if not model_name:
         print("错误：未提供模型名称。")
         return []
-
-    # 2. 根据传入的 model_name 动态创建模型实例
-    try:
-        model = genai.GenerativeModel(model_name)
-    except Exception as e:
-        print(f"创建Gemini模型 '{model_name}' 失败: {e}")
-        return []
+    
+    # 获取API密钥
+    if not api_key:
+        api_key = os.environ.get("GEMINI_API_KEY")
+        if not api_key:
+            print("错误：未提供API密钥")
+            return []
 
     prompt_template = """
     你是一位顶尖的中文测试开发专家。你的任务是基于我提供的API文档和一套已有的测试环境变量，设计出高质量、有业务价值的测试用例。
@@ -323,6 +431,15 @@ def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model_name
     {related_models_json}
     ```
 
+    **第四部分：这些"参数路径"在本轮必须被覆盖并提供有效值（除非文档声明为系统参数）**
+    - 这些是由人工二次确认后追加的"必填/强制覆盖"参数，请在所有你产出的用例中优先考虑并确保提供值。
+    - 如果它们的取值来源于环境变量库，请使用 `${{变量名}}` 的引用格式；如需字面量，应符合业务语义。
+    - 支持顶层或嵌套路径，使用点号/下标表示，例如：`query_body.orders[0].item_title`。
+    - 如果涉及复杂对象（如 `query_body`、`orders` 等），请确保结构完整且字段名严格匹配模型文档。
+    ```json
+    {extra_required_params_json}
+    ```
+
     **你的核心工作方法和原则：**
     1.  **用例范围**：只设计 `args` 部分的业务参数。**完全不需要考虑 `_app`, `_t`, `_sign`, `_sign_kind` 等系统参数**，它们由框架自动处理。
     2.  **智能映射是关键！** 你需要深刻理解API参数的含义（参考其`description`），然后在【测试环境变量库】中找到`description`最匹配的变量。
@@ -343,6 +460,7 @@ def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model_name
     - 你的整个回答必须是一个**纯粹的、合法的JSON数组**。
     - `case_name`键的值**必须是中文**，简洁明了，能体现测试目的。
     - `parameters`键的值是一个对象，其键值对必须遵循上述的**引用格式**（`page`, `limit`, 和创造性负向用例的值除外）。
+    - 请最多输出 {max_cases} 条用例，确保内容精炼、避免解释文字，仅输出数组本身。
     
     **JSON结构示例（正确格式）：**
     对于包含嵌套数组的参数，请使用如下格式：
@@ -379,14 +497,12 @@ def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model_name
     prompt = prompt.replace("{api_doc_json}", json.dumps(api_doc, ensure_ascii=False, indent=2))
     prompt = prompt.replace("{test_data_json}", test_data_json)
     prompt = prompt.replace("{related_models_json}", json.dumps(related_models, ensure_ascii=False, indent=2))
+    prompt = prompt.replace("{extra_required_params_json}", json.dumps(extra_required_params or [], ensure_ascii=False, indent=2))
+    prompt = prompt.replace("{max_cases}", str(max_cases))
 
-    print(f"\n>>> 正在使用模型 {model_name} 请求 Gemini 设计智能测试用例，请稍候...")
     try:
-        request_options = {"timeout": 120}
-        # 3. 使用新创建的 model 实例
-        response = model.generate_content(prompt, request_options=request_options)
-
-        raw_text = response.text
+        # 调用Gemini API（支持反代或直接调用）
+        raw_text = call_gemini_api(prompt, model_name, api_key, base_url)
         
         if not raw_text:
             print("Gemini未返回有效内容")
@@ -405,8 +521,8 @@ def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model_name
         return test_cases
     except Exception as e:
         print(f"\n调用或解析Gemini API时出错: {e}")
-        if 'response' in locals() and hasattr(response, 'text'):
-            print("Gemini 原始响应(部分):", response.text[:500])
+        if 'raw_text' in locals():
+            print("Gemini 原始响应(部分):", raw_text[:500] if raw_text else "无响应")
         return []
 # --- MODIFICATION END ---
 
@@ -415,6 +531,8 @@ def generate_scripts_for_case(api_doc: dict, test_case: dict) -> str:
     """为单个测试用例生成最终正确的BeanShell脚本和请求体"""
     case_name = test_case.get("case_name", "未命名用例")
     case_params = test_case.get("parameters", {})
+    # 规范化占位符格式：将 ${{var}} 统一为 ${var}
+    case_params = _normalize_placeholders_recursive(case_params)
     api_args = api_doc.get("request", {}).get("args", [])
 
     # 准备业务参数部分
@@ -444,6 +562,28 @@ def generate_scripts_for_case(api_doc: dict, test_case: dict) -> str:
                     normalized = _normalize_json_like_to_compact_text(value)
                     special_literal_overrides[name] = normalized
                 business_param_parts.append(f"{name}=${{__urlencode(${{{name}}})}}")
+                continue
+
+            # 简单类型为 String 的参数：字面量也需要进行 URL 编码，保证签名一致
+            simple_type = param_def.get('type') if not isinstance(param_def.get('type'), dict) else None
+            if isinstance(simple_type, str) and simple_type.lower() == 'string':
+                if isinstance(value, str) and value.startswith('${'):
+                    # 变量引用的字符串：已有逻辑会编码
+                    var_names = re.findall(r'\$\{([a-zA-Z0-9_]+)\}', value)
+                    is_multi_vars = len(var_names) >= 2
+                    if name == 'page' or name == 'limit':
+                        business_param_parts.append(f"{name}={value}")
+                    elif is_multi_vars:
+                        combined_multi_var_map[name] = var_names
+                        business_param_parts.append(f"{name}=${{{name}}}")
+                    elif len(var_names) == 1:
+                        business_param_parts.append(f"{name}=${{__urlencode(${{{var_names[0]}}})}}")
+                    else:
+                        business_param_parts.append(f"{name}={value}")
+                else:
+                    # 字面量字符串：写入 vars 并在签名/请求体侧统一编码
+                    special_literal_overrides[name] = str(value)
+                    business_param_parts.append(f"{name}=${{__urlencode(${{{name}}})}}")
                 continue
 
             # 根据值的类型决定格式
@@ -602,6 +742,28 @@ def _normalize_json_like_to_compact_text(value) -> str:
         # 兜底：转字符串
         return str(value)
 
+def _normalize_var_placeholders_in_text(text: str) -> str:
+    """将 ${{var}} 形式规范化为 ${var}。对非字符串输入原样返回。"""
+    try:
+        if not isinstance(text, str):
+            return text
+        return re.sub(r"\$\{\{([a-zA-Z0-9_]+)\}\}", r"${\1}", text)
+    except Exception:
+        return text
+
+def _normalize_placeholders_recursive(value):
+    """递归规范化任意结构中的占位符文本。"""
+    try:
+        if isinstance(value, dict):
+            return {k: _normalize_placeholders_recursive(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_normalize_placeholders_recursive(v) for v in value]
+        if isinstance(value, str):
+            return _normalize_var_placeholders_in_text(value)
+        return value
+    except Exception:
+        return value
+
 if __name__ == "__main__":
     env_file_path = "MS_25_Environments_variables.json"
     test_data = load_test_data(env_file_path)
@@ -612,9 +774,9 @@ if __name__ == "__main__":
 
         if api_doc:
             # --- MODIFICATION START ---
-            # 4. 在测试运行中，传递一个默认的模型名称
+            # 4. 在测试运行中，传递默认参数
             default_model = "gemini-2.5-flash"
-            test_cases = design_knowledge_driven_cases(api_doc, test_data, default_model)
+            test_cases = design_knowledge_driven_cases(api_doc, test_data, default_model, None, 6)
             # --- MODIFICATION END ---
 
             if not test_cases:
