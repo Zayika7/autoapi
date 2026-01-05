@@ -502,6 +502,28 @@ def generate_scripts_for_case(api_doc: dict, test_case: dict) -> str:
                 business_param_parts.append(f"{name}=${{__urlencode(${{{name}}})}}")
                 continue
 
+            # 简单类型为 String 的参数：字面量也需要进行 URL 编码，保证签名一致
+            simple_type = param_def.get('type') if not isinstance(param_def.get('type'), dict) else None
+            if isinstance(simple_type, str) and simple_type.lower() == 'string':
+                if isinstance(value, str) and value.startswith('${'):
+                    # 变量引用的字符串：已有逻辑会编码
+                    var_names = re.findall(r'\$\{([a-zA-Z0-9_]+)\}', value)
+                    is_multi_vars = len(var_names) >= 2
+                    if name == 'page' or name == 'limit':
+                        business_param_parts.append(f"{name}={value}")
+                    elif is_multi_vars:
+                        combined_multi_var_map[name] = var_names
+                        business_param_parts.append(f"{name}=${{{name}}}")
+                    elif len(var_names) == 1:
+                        business_param_parts.append(f"{name}=${{__urlencode(${{{var_names[0]}}})}}")
+                    else:
+                        business_param_parts.append(f"{name}={value}")
+                else:
+                    # 字面量字符串：写入 vars 并在签名/请求体侧统一编码
+                    special_literal_overrides[name] = str(value)
+                    business_param_parts.append(f"{name}=${{__urlencode(${{{name}}})}}")
+                continue
+
             # 根据值的类型决定格式
             if isinstance(value, str) and value.startswith('${'):
                 # 对于变量引用（支持逗号分隔的多变量）
