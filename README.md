@@ -3,18 +3,20 @@
 一个支持多种AI模型的测试用例自动生成工具，包含两套功能逻辑：
 
 1. **豆包AI版本** (`doubao_gui.py`) - 基于豆包AI，具备配置记忆功能
-2. **Gemini AI版本** (`gui.py`) - 基于Google Gemini AI
+2. **Gemini AI版本** (`gui_modern.py`) - 基于Google Gemini AI，支持高级功能
 
 支持GUI界面操作，可根据需要选择不同的AI模型。
 
 ## ✨ 主要特性
 
-- 🧠 **智能记忆**：自动保存和加载用户配置（API密钥、模型、接口路径等）
+- 🧠 **智能记忆**：自动保存和加载用户配置
 - 🎯 **动态文件选择**：支持选择任意JSON格式的测试数据文件
 - 🔧 **配置管理**：一键重置配置到默认值
 - 📝 **异步生成**：不阻塞界面的测试用例生成
 - 📋 **复制功能**：方便复制生成的脚本内容
 - 🧭 **导航支持**：浏览所有生成的测试用例
+- 🔄 **撤回支持**：支持 Ctrl+Z 撤回文本编辑
+- 🤖 **模型获取**：一键获取可用模型列表
 
 ## 🚀 快速开始
 
@@ -32,7 +34,7 @@ python doubao_gui.py
 
 **Gemini AI版本：**
 ```bash
-python gui.py
+python gui_modern.py
 ```
 
 ### 3. 构建应用（可选）
@@ -78,7 +80,8 @@ python init_git.py
 autoapi/
 ├── doubao_gui.py              # 豆包AI版本GUI界面（含记忆功能）
 ├── doubao.py                  # 豆包API模块
-├── gui.py                     # Gemini AI版本GUI界面
+├── gui_modern.py              # Gemini AI版本GUI界面（现代化，支持撤回等高级功能）
+├── gui.py                     # Gemini AI版本GUI界面（旧版）
 ├── gemini.py                  # Gemini API模块
 ├── doubao_gui_config_example.json  # 豆包版本配置文件示例
 ├── build.py                   # Windows exe打包脚本

@@ -68,8 +68,8 @@ def parse_script_block(script_block: str) -> dict:
         result["body"] = body.group(1).strip()
     return result
 
-# Removed old pack-based ModernApp class to avoid duplicate GUI instances.
-# The authoritative, grid-based `App` class below is the active UI implementation.
+# 移除了旧的 pack-based ModernApp 类，避免重复的GUI实例。
+# 下方的 grid-based App 类是主要的UI实现。
 
     def update_file_status(self):
         fp = self.test_data_file_var.get()
@@ -227,9 +227,8 @@ def parse_script_block(script_block: str) -> dict:
         except Exception as e:
             self.after(0, lambda: self.status_var.set(f"对话出错: {e}"))
 
-# NOTE: Do not auto-launch the older pack-based `ModernApp` here.
-# The intended entrypoint is the grid-based `App` at the end of this file.
-# --- START OF MODERN GUI WITH CUSTOMTKINTER ---
+# 注意：不要在此自动启动旧的 pack-based ModernApp。
+# 主入口是文件末尾的 grid-based App 类。
 
 import customtkinter as ctk
 import tkinter as tk
@@ -241,13 +240,13 @@ import os
 import json
 from pathlib import Path
 
-# 修改导入，使用gemini后端
+# 导入 Gemini 后端模块
 import gemini
 import conversation_prompt
 
-# 设置CustomTkinter主题
-ctk.set_appearance_mode("dark")  # 可选: "light" 或 "dark"
-ctk.set_default_color_theme("blue")  # 可选: "blue", "green", "dark-blue"
+# 设置界面主题
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
 
 CONFIG_FILE = "gemini_gui_config.json"
 
@@ -349,12 +348,16 @@ class App(ctk.CTk):
         self.api_doc = None
         self.extra_required_params = self.config.get("extra_required_params", [])  # 参数路径列表
 
+        # 撤回（undo）栈：用于支持 Ctrl+Z 多级撤回
+        self._undo_stacks = {"pre1": [], "pre2": [], "body": []}
+        self._max_undo_stack = 50
+
         self._bind_config_events()
 
         self._build_ui()
 
     def _safe_call(self, fn, *args, **kwargs):
-        """在主线程安全执行回调，避免在 widget 已销毁时触发 Tcl 错误。"""
+        """安全执行回调，避免 widget 销毁错误"""
         try:
             if not getattr(self, "winfo_exists", lambda: True)():
                 return
@@ -363,6 +366,7 @@ class App(ctk.CTk):
             print(f"[safe_call] 回调失败: {e}")
 
     def _safe_after(self, ms, fn, *args, **kwargs):
+        """安全延迟执行，避免异常"""
         try:
             self.after(ms, lambda: self._safe_call(fn, *args, **kwargs))
         except Exception:
@@ -380,7 +384,7 @@ class App(ctk.CTk):
         self.max_cases_var.trace_add("write", self._on_config_change)
 
     def _on_config_change(self, *args):
-        """配置变更时的回调函数"""
+        """配置变更回调"""
         self._save_current_config()
 
     def _save_current_config(self):
@@ -422,8 +426,8 @@ class App(ctk.CTk):
 
             self.update_file_status()
 
-    def _build_ui(self) -> None:
-        """建立用户界面"""
+    def _build_ui(self):
+        """构建用户界面"""
         # 设置网格布局权重
         self.grid_rowconfigure(0, weight=0)  # 顶部区域
         self.grid_rowconfigure(1, weight=0)  # 配置区域
@@ -498,8 +502,7 @@ class App(ctk.CTk):
         self.file_status_label.grid(row=0, column=3, padx=(8, 0))
 
         # 代理配置区域
-        # 本地代理选项已移除：所有 API 调用均通过反代 base_url 进行
-        #（保留配置文件中的代理字段以兼容旧配置）
+        # 本地代理选项已移除，所有 API 调用通过反代进行
 
         # 反代URL配置区域
         proxy2_frame = ctk.CTkFrame(self)
@@ -544,6 +547,9 @@ class App(ctk.CTk):
         ctk.CTkLabel(case_frame, text="当前用例:").grid(row=0, column=0, padx=(0, 8))
         self.case_name_label = ctk.CTkLabel(case_frame, textvariable=self.case_name_var, font=ctk.CTkFont(size=12))
         self.case_name_label.grid(row=0, column=1, padx=(0, 8), sticky="w")
+        # 复制用例名称按钮
+        self.copy_case_name_btn = ctk.CTkButton(case_frame, text="复制名称", command=self.copy_case_name, width=80)
+        self.copy_case_name_btn.grid(row=0, column=2, padx=(0, 8))
 
         # 主体区域：三个文本框
         body_frame = ctk.CTkFrame(self)
@@ -571,6 +577,10 @@ class App(ctk.CTk):
 
         self.pre1_text = ctk.CTkTextbox(left_frame, wrap="none")
         self.pre1_text.grid(row=1, column=0, sticky="nsew")
+        # 绑定撤回与变更记录
+        self.pre1_text.bind("<KeyRelease>", lambda e: self._on_text_change("pre1", e))
+        self.pre1_text.bind("<Control-z>", lambda e: self._undo_text("pre1", e))
+        self.pre1_text.bind("<Control-Z>", lambda e: self._undo_text("pre1", e))
 
         # 右侧：前置脚本2和请求体
         right_frame = ctk.CTkFrame(body_frame)
@@ -596,6 +606,10 @@ class App(ctk.CTk):
 
         self.pre2_text = ctk.CTkTextbox(pre2_frame, wrap="none")
         self.pre2_text.grid(row=1, column=0, sticky="nsew")
+        # 绑定撤回与变更记录
+        self.pre2_text.bind("<KeyRelease>", lambda e: self._on_text_change("pre2", e))
+        self.pre2_text.bind("<Control-z>", lambda e: self._undo_text("pre2", e))
+        self.pre2_text.bind("<Control-Z>", lambda e: self._undo_text("pre2", e))
 
         # 请求体区域
         body_sub_frame = ctk.CTkFrame(right_frame, fg_color="transparent")
@@ -614,8 +628,12 @@ class App(ctk.CTk):
 
         self.body_text = ctk.CTkTextbox(body_sub_frame, wrap="none")
         self.body_text.grid(row=1, column=0, sticky="nsew")
+        # 绑定撤回与变更记录
+        self.body_text.bind("<KeyRelease>", lambda e: self._on_text_change("body", e))
+        self.body_text.bind("<Control-z>", lambda e: self._undo_text("body", e))
+        self.body_text.bind("<Control-Z>", lambda e: self._undo_text("body", e))
 
-        self.update_file_status()
+            self.update_file_status()
 
     def select_test_data_file(self):
         """选择测试数据文件"""
@@ -662,6 +680,55 @@ class App(ctk.CTk):
         except Exception as e:
             self.status_label.configure(text=f"复制失败: {e}")
 
+    def copy_case_name(self):
+        """复制当前用例名称到剪贴板"""
+        try:
+            name = self.case_name_var.get().strip()
+            if name:
+                self.clipboard_clear()
+                self.clipboard_append(name)
+                self.status_label.configure(text="用例名称已复制")
+            else:
+                self.status_label.configure(text="用例名称为空")
+        except Exception as e:
+            self.status_label.configure(text=f"复制名称失败: {e}")
+
+    # 撤回功能支持
+    def _push_undo(self, key: str):
+        """压入撤回栈，避免重复"""
+        try:
+            widget = getattr(self, f"{key}_text")
+            content = widget.get("1.0", tk.END)
+            stack = self._undo_stacks.setdefault(key, [])
+            if not stack or stack[-1] != content:
+                stack.append(content)
+                if len(stack) > self._max_undo_stack:
+                    stack.pop(0)
+        except Exception:
+            pass
+
+    def _on_text_change(self, key: str, event=None):
+        """记录文本变更用于撤回"""
+        self._push_undo(key)
+
+    def _undo_text(self, key: str, event=None):
+        """执行撤回操作（Ctrl+Z）"""
+        try:
+            stack = self._undo_stacks.get(key, [])
+            if len(stack) >= 2:
+                # 弹出当前状态，恢复上一个状态
+                stack.pop()
+                prev = stack[-1]
+                widget = getattr(self, f"{key}_text")
+                widget.delete("1.0", tk.END)
+                widget.insert("1.0", prev)
+                self.status_label.configure(text="已撤回 (Ctrl+Z)")
+            else:
+                self.status_label.configure(text="无可撤回历史")
+        except Exception:
+            pass
+        return "break"
+
     def on_generate(self):
         """生成测试用例"""
         api_key = self.api_key_var.get().strip()
@@ -686,12 +753,12 @@ class App(ctk.CTk):
         """在线程中执行生成逻辑"""
         try:
             # 强制使用反代 base_url；清除任何本地 HTTP_PROXY 环境以避免直连代理影响
-            if 'HTTP_PROXY' in os.environ:
-                del os.environ['HTTP_PROXY']
-            if 'HTTPS_PROXY' in os.environ:
-                del os.environ['HTTPS_PROXY']
-            gemini.PROXY_CONFIG['http'] = None
-            gemini.PROXY_CONFIG['https'] = None
+                if 'HTTP_PROXY' in os.environ:
+                    del os.environ['HTTP_PROXY']
+                if 'HTTPS_PROXY' in os.environ:
+                    del os.environ['HTTPS_PROXY']
+                gemini.PROXY_CONFIG['http'] = None
+                gemini.PROXY_CONFIG['https'] = None
 
             # 配置Gemini API密钥（仅在不使用反代时配置）
             api_key = self.api_key_var.get()
@@ -826,6 +893,16 @@ class App(ctk.CTk):
                 self.pre2_text.insert("1.0", case["pre2"])
             if case["body"]:
                 self.body_text.insert("1.0", case["body"])
+            # 初始化撤回栈，记录当前初始状态以便撤回
+            try:
+                self._undo_stacks["pre1"] = []
+                self._undo_stacks["pre2"] = []
+                self._undo_stacks["body"] = []
+                self._push_undo("pre1")
+                self._push_undo("pre2")
+                self._push_undo("body")
+            except Exception:
+                pass
 
     def on_prev(self):
         """显示上一条用例"""
@@ -1140,8 +1217,5 @@ class App(ctk.CTk):
 
 
 if __name__ == "__main__":
-    # 启动主界面（使用 App 的网格布局版本以匹配参考布局）
     app = App()
     app.mainloop()
-
-# --- END OF MODERN GUI WITH CUSTOMTKINTER ---
