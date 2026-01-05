@@ -1,5 +1,0 @@
-import shutil
-
-# Backup of gui_modern_kim_fixed.py
-shutil.copyfile("gui_modern_kim_fixed.py", "gui_modern_kim_fixed.py.bak")
-
