@@ -633,7 +633,7 @@ class App(ctk.CTk):
         self.body_text.bind("<Control-z>", lambda e: self._undo_text("body", e))
         self.body_text.bind("<Control-Z>", lambda e: self._undo_text("body", e))
 
-            self.update_file_status()
+        self.update_file_status()
 
     def select_test_data_file(self):
         """选择测试数据文件"""
@@ -753,12 +753,12 @@ class App(ctk.CTk):
         """在线程中执行生成逻辑"""
         try:
             # 强制使用反代 base_url；清除任何本地 HTTP_PROXY 环境以避免直连代理影响
-                if 'HTTP_PROXY' in os.environ:
-                    del os.environ['HTTP_PROXY']
-                if 'HTTPS_PROXY' in os.environ:
-                    del os.environ['HTTPS_PROXY']
-                gemini.PROXY_CONFIG['http'] = None
-                gemini.PROXY_CONFIG['https'] = None
+            if 'HTTP_PROXY' in os.environ:
+                del os.environ['HTTP_PROXY']
+            if 'HTTPS_PROXY' in os.environ:
+                del os.environ['HTTPS_PROXY']
+            gemini.PROXY_CONFIG['http'] = None
+            gemini.PROXY_CONFIG['https'] = None
 
             # 配置Gemini API密钥（仅在不使用反代时配置）
             api_key = self.api_key_var.get()
