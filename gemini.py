@@ -289,95 +289,149 @@ def collect_related_models(api_doc: dict) -> dict:
     return models
 
 def call_gemini_api(prompt: str, model_name: str, api_key: str, base_url: str = None) -> str:
-    """调用Gemini API生成内容，支持通过反代或直接调用
-    
+    """调用Gemini API生成内容，**仅支持通过反代（OpenAI-compatible）方式访问**。
+
     Args:
         prompt: 提示词
         model_name: 模型名称
-        api_key: API密钥
-        base_url: 反代URL（如果提供，将使用openai库通过反代访问；否则使用google-generativeai库）
-    
+        api_key: API密钥（可由反代在服务器端校验或由客户端提供）
+        base_url: 反代URL（必须提供；仅支持通过反代访问）
+
     Returns:
         API返回的文本内容
     """
-    if base_url and OPENAI_AVAILABLE:
-        # 使用openai库通过反代访问
+    # 强制使用反代：如果没有提供 base_url 则直接返回错误（不再使用 google-generativeai 直连）
+    if not base_url:
+        print("错误: 必须提供反代 URL（base_url），当前配置不允许直接使用 google-generativeai 直连。")
+        return ""
+    if not OPENAI_AVAILABLE:
+        print("错误: openai 库不可用，无法通过反代访问。请安装 openai 库。")
+        return ""
+
+    # 使用openai库通过反代访问
+    try:
+        print(f">>> 正在通过反代请求Gemini API设计智能测试用例，请稍候...")
+        print(f"反代URL: {base_url}")
+        print(f"使用模型: {model_name}")
+        
+        client = OpenAI(
+            base_url=base_url,
+            api_key=api_key,
+        )
+        
+        # 优先尝试非流式
         try:
-            print(f">>> 正在通过反代请求Gemini API设计智能测试用例，请稍候...")
-            print(f"反代URL: {base_url}")
-            print(f"使用模型: {model_name}")
-            
-            client = OpenAI(
-                base_url=base_url,
-                api_key=api_key,
-            )
-            
-            # 优先尝试非流式
-            try:
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=[
-                        {
-                            "role": "user",
-                            "content": prompt
-                        }
-                    ],
-                    temperature=0.6,
-                    max_tokens=20000
-                )
-                if response.choices and len(response.choices) > 0:
-                    content = response.choices[0].message.content
-                    print(f"<<< 通过反代成功设计了测试用例！")
-                    return content
-            except Exception as e_non_stream:
-                print(f"普通模式可能被截断/失败，尝试流式模式: {e_non_stream}")
-            
-            # 流式：逐块拼接
-            stream = client.chat.completions.create(
+            response = client.chat.completions.create(
                 model=model_name,
-                messages=[{"role": "user", "content": prompt}],
+                messages=[
+                    {
+                        "role": "user",
+                        "content": prompt
+                    }
+                ],
                 temperature=0.6,
-                max_tokens=20000,
-                stream=True
+                max_tokens=20000
             )
-            chunks = []
-            for event in stream:
-                try:
-                    delta = getattr(event.choices[0].delta, "content", None)
-                    if delta:
-                        chunks.append(delta)
-                except Exception:
-                    continue
-            content = "".join(chunks)
-            if content:
-                print(f"<<< 通过反代成功设计了测试用例！（流式）")
+            if response.choices and len(response.choices) > 0:
+                content = response.choices[0].message.content
+                print(f"<<< 通过反代成功设计了测试用例！")
                 return content
-            print("反代API返回为空")
-            return ""
-                
-        except Exception as e:
-            print(f"通过反代调用Gemini API失败: {e}")
-            return ""
-    else:
-        # 使用google-generativeai库直接调用
-        try:
-            print(f">>> 正在使用模型 {model_name} 请求 Gemini 设计智能测试用例，请稍候...")
-            # 配置API密钥（如果尚未配置）
-            if api_key:
-                genai.configure(api_key=api_key)
-            model = genai.GenerativeModel(model_name)
-            request_options = {"timeout": 120}
-            response = model.generate_content(prompt, request_options=request_options)
+        except Exception as e_non_stream:
+            print(f"普通模式可能被截断/失败，尝试流式模式: {e_non_stream}")
+        
+        # 流式：逐块拼接
+        stream = client.chat.completions.create(
+            model=model_name,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.6,
+            max_tokens=20000,
+            stream=True
+        )
+        chunks = []
+        for event in stream:
+            try:
+                delta = getattr(event.choices[0].delta, "content", None)
+                if delta:
+                    chunks.append(delta)
+            except Exception:
+                continue
+        content = "".join(chunks)
+        if content:
+            print(f"<<< 通过反代成功设计了测试用例！（流式）")
+            return content
+        print("反代API返回为空")
+        return ""
             
-            if response.text:
-                print(f"<<< Gemini 成功设计了测试用例！")
-                return response.text
-            else:
-                print("Gemini未返回有效内容")
-                return ""
-        except Exception as e:
-            print(f"调用Gemini API时出错: {e}")
-            return ""
+    except Exception as e:
+        print(f"通过反代调用Gemini API失败: {e}")
+        return ""
+
+
+def list_models(base_url: str = None, api_key: str = None) -> list:
+    """通过反代（OpenAI-compatible）列出可用模型。返回模型 id 列表。"""
+    if not base_url:
+        base_url = os.environ.get("GEMINI_BASE_URL") or GEMINI_BASE_URL
+    if not base_url:
+        print("错误: list_models 需要提供反代 base_url 或设置环境变量 GEMINI_BASE_URL。")
+        return []
+    if not OPENAI_AVAILABLE:
+        print("错误: openai 库不可用，无法通过反代列出模型。")
+        return []
+    try:
+        client = OpenAI(base_url=base_url, api_key=api_key)
+        resp = client.models.list()
+        models = []
+
+        # 尝试从 resp 中提取可迭代的 data 列表（支持多种返回类型）
+        iterable = None
+        if hasattr(resp, "data"):
+            iterable = resp.data
+        elif isinstance(resp, dict) and "data" in resp:
+            iterable = resp.get("data")
+        elif isinstance(resp, (list, tuple)):
+            iterable = resp
+
+        # 如果拿到可迭代对象，逐项提取 id/name
+        if iterable is not None:
+            try:
+                for m in iterable:
+                    if isinstance(m, dict):
+                        name = m.get("id") or m.get("name")
+                    else:
+                        name = getattr(m, "id", None) or getattr(m, "name", None)
+                    if name:
+                        models.append(name)
+            except Exception:
+                # 如果 iterable 不是简单可迭代（例如 openai 的 paged 对象），尝试转换为 list 再处理
+                try:
+                    for m in list(iterable):
+                        if isinstance(m, dict):
+                            name = m.get("id") or m.get("name")
+                        else:
+                            name = getattr(m, "id", None) or getattr(m, "name", None)
+                        if name:
+                            models.append(name)
+                except Exception:
+                    iterable = None
+
+        # 如果仍然没有解析到模型列表，退到解析字符串表示，尝试用正则提取 id 字段
+        if not models:
+            s = str(resp)
+            # 匹配 id='gemini-2.5-pro' 或 id="..." 或 Model(id='...'
+            found = re.findall(r"id=['\"]([^'\"]+)['\"]", s)
+            if not found:
+                found = re.findall(r"Model\(id=['\"]([^'\"]+)['\"]", s)
+            for name in found:
+                if name and name not in models:
+                    models.append(name)
+
+        # 最后兜底：如果仍为空，将整个响应字符串作为单一选项返回，便于诊断
+        if not models:
+            models.append(str(resp))
+        return models
+    except Exception as e:
+        print(f"列出模型失败: {e}")
+        return []
 
 
 # --- MODIFICATION START ---
@@ -396,13 +450,18 @@ def design_knowledge_driven_cases(api_doc: dict, test_data_json: str, model_name
     if not model_name:
         print("错误：未提供模型名称。")
         return []
+    # 强制使用反代：优先使用传入的 base_url，其次使用环境变量或模块级常量
+    if not base_url:
+        base_url = os.environ.get("GEMINI_BASE_URL") or GEMINI_BASE_URL
+    if not base_url:
+        print("错误：当前配置只支持通过反代 URL 访问 Gemini，请在 GUI 中填写反代 URL（base_url）。")
+        return []
     
-    # 获取API密钥
+    # 获取API密钥（仍然尝试从环境变量读取，如果未提供则警告）
     if not api_key:
         api_key = os.environ.get("GEMINI_API_KEY")
         if not api_key:
-            print("错误：未提供API密钥")
-            return []
+            print("警告：未提供 API Key；如果反代需要认证，请在 GUI 中填写 API Key。")
 
     prompt_template = """
     你是一位顶尖的中文测试开发专家。你的任务是基于我提供的API文档和一套已有的测试环境变量，设计出高质量、有业务价值的测试用例。
