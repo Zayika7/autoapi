@@ -5,7 +5,7 @@
 1. **豆包AI版本** (`doubao_gui.py`) - 基于豆包AI，具备配置记忆功能
 2. **Gemini AI版本** (`gui_modern.py`) - 基于Google Gemini AI，支持高级功能
 
-支持GUI界面操作，可根据需要选择不同的AI模型。
+支持GUI界面操作，可根据需要选择不同的AI模型
 
 ## ✨ 主要特性
 
